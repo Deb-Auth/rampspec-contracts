@@ -11,7 +11,7 @@ use soroban_sdk::{
     },
     xdr::ToXdr,
 };
-use web_auth_fixture::{WebAuthFixture, WebAuthFixtureClient};
+use web_auth_fixture::{FixtureMode, WebAuthFixture, WebAuthFixtureClient};
 
 fn input(env: &Env, publisher: &Address, marker: u8) -> EvidenceInput {
     EvidenceInput {
@@ -95,17 +95,21 @@ fn load_baselines() -> Value {
     serde_json::from_str(&raw).expect("valid baselines.json")
 }
 
-fn setup_web_auth(env: &Env) -> (WebAuthFixtureClient<'_>, Address, Address, Address) {
+// Fixed, well-formed account addresses: the fixture requires `G...` server and
+// client-domain accounts.
+const SERVER_ACCOUNT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+const CLIENT_DOMAIN_ACCOUNT: &str = "GAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCF6M";
+
+fn setup_web_auth(env: &Env) -> (WebAuthFixtureClient<'_>, Address, Address) {
     let contract_id = env.register(WebAuthFixture, ());
     let client = WebAuthFixtureClient::new(env, &contract_id);
     let admin = Address::generate(env);
-    let server = Address::generate(env);
+    let server = Address::from_str(env, SERVER_ACCOUNT);
     let account = Address::generate(env);
 
-    client.initialize(&admin, &SCHEMA_VERSION);
-    client.configure(&admin, &server, &String::from_str(env, "example.org"));
+    client.initialize(&admin, &FixtureMode::Accept, &0, &u32::MAX);
 
-    (client, admin, server, account)
+    (client, server, account)
 }
 
 fn build_web_auth_args(
@@ -164,28 +168,31 @@ fn assert_web_auth_scenario(
         .unwrap_or_else(|| panic!("missing memoryMax for {scenario_name}"));
     let writes_max = scenario["storageWritesMax"]
         .as_u64()
-        .unwrap_or_else(|| panic!("missing storageWritesMax for {scenario_name}"))
-        as u32;
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or_else(|| panic!("missing storageWritesMax for {scenario_name}"));
     let events_max = scenario["eventsMax"]
         .as_u64()
-        .unwrap_or_else(|| panic!("missing eventsMax for {scenario_name}"))
-        as usize;
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or_else(|| panic!("missing eventsMax for {scenario_name}"));
 
     env.cost_estimate().budget().reset_tracker();
     client.web_auth_verify(args);
 
     assert_budget(env, cpu_max, memory_max);
 
+    // The baseline counts contract writes; the host also writes one nonce per
+    // authorization root.
+    let auth_writes = u32::try_from(expected_auth_roots).unwrap();
     let resources = env.cost_estimate().resources();
     assert!(
-        resources.write_entries <= writes_max,
-        "{scenario_name}: write_entries {} exceeds {writes_max}",
+        resources.write_entries <= writes_max + auth_writes,
+        "{scenario_name}: write_entries {} exceeds {writes_max} + {auth_writes} auth nonces",
         resources.write_entries
     );
     assert!(
-        env.events().all().len() as usize <= events_max,
+        env.events().all().events().len() <= events_max,
         "{scenario_name}: emitted {} events, max is {events_max}",
-        env.events().all().len()
+        env.events().all().events().len()
     );
     assert!(
         env.auths().len() >= expected_auth_roots,
@@ -193,14 +200,13 @@ fn assert_web_auth_scenario(
         env.auths().len()
     );
 
-    let events_before_replay = env.events().all().len();
     assert!(
         client.try_web_auth_verify(args).is_err(),
         "{scenario_name}: replay must be rejected"
     );
     assert_eq!(
-        env.events().all().len(),
-        events_before_replay,
+        env.events().all().events().len(),
+        0,
         "{scenario_name}: failed replay emitted ghost events"
     );
 }
@@ -802,7 +808,7 @@ fn web_auth_verify_stays_within_resource_budgets() {
     {
         let env = Env::default();
         env.mock_all_auths();
-        let (client, _admin, server, account) = setup_web_auth(&env);
+        let (client, server, account) = setup_web_auth(&env);
         let args = build_web_auth_args(
             &env,
             &account,
@@ -819,8 +825,8 @@ fn web_auth_verify_stays_within_resource_budgets() {
     {
         let env = Env::default();
         env.mock_all_auths();
-        let (client, _admin, server, account) = setup_web_auth(&env);
-        let client_domain_account = Address::generate(&env);
+        let (client, server, account) = setup_web_auth(&env);
+        let client_domain_account = Address::from_str(&env, CLIENT_DOMAIN_ACCOUNT);
         let args = build_web_auth_args(
             &env,
             &account,
@@ -837,9 +843,9 @@ fn web_auth_verify_stays_within_resource_budgets() {
     {
         let env = Env::default();
         env.mock_all_auths();
-        let (client, _admin, server, account) = setup_web_auth(&env);
-        let client_domain_account = Address::generate(&env);
-        let max_nonce = "n".repeat(64);
+        let (client, server, account) = setup_web_auth(&env);
+        let client_domain_account = Address::from_str(&env, CLIENT_DOMAIN_ACCOUNT);
+        let max_nonce = "n".repeat(128);
         let max_web_auth_domain = format!("{}.example.org", "a".repeat(48));
         let max_client_domain = format!("{}.wallet.example.org", "b".repeat(40));
         let args = build_web_auth_args(

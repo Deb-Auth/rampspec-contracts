@@ -1,28 +1,22 @@
 use evidence_registry::{EvidenceRegistry, EvidenceRegistryClient};
 use proptest::prelude::*;
+use rampspec_shared_types::SUPPORTED_PROTOCOL_BITMAP;
 use rampspec_shared_types::{
     ContractError, EvidenceInput, EvidenceStatus, NetworkKind, PersistentKeyV1, SCHEMA_VERSION,
-};
-use soroban_sdk::{
-    Address, BytesN, Env, testutils::Address as _, testutils::Events as _, testutils::Ledger as _,
-    testutils::storage::Persistent as _,
-};
-use std::collections::BTreeMap;
-use rampspec_shared_types::{
-    EvidenceInput, NetworkKind, PersistentKeyV1, SCHEMA_VERSION, SUPPORTED_PROTOCOL_BITMAP,
 };
 use rampspec_test_support::{
     AdminOp, AttestorOp, EvidenceIndexOp, admin_op_strategy, attestor_op_strategy,
     evidence_index_op_strategy,
 };
 use soroban_sdk::{
-    Address, BytesN, Env,
-    testutils::{
-        Address as _, Events as _, MockAuth, MockAuthInvoke,
-        storage::{Instance as _, Persistent as _},
-    },
-    IntoVal,
+    Address, BytesN, Env, testutils::Address as _, testutils::Events as _, testutils::Ledger as _,
+    testutils::storage::Persistent as _,
 };
+use soroban_sdk::{
+    IntoVal,
+    testutils::{MockAuth, MockAuthInvoke, storage::Instance as _},
+};
+use std::collections::BTreeMap;
 const PERSISTENT_TTL_TARGET: u32 = 3_110_400;
 
 fn setup() -> (Env, Address, Address, Address) {
@@ -453,7 +447,6 @@ proptest! {
         let mut model: BTreeMap<usize, (bool, u8)> = BTreeMap::new();
 
         for op in ops {
-            let events_before = env.events().all().len();
             let instance_ttl_before = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
 
             match op {
@@ -462,15 +455,14 @@ proptest! {
                     let meta = BytesN::from_array(&env, &[meta_marker; 32]);
                     let res = client.try_register_attestor(addr, &meta);
 
-                    if model.contains_key(&actor_idx) {
-                        prop_assert!(res.is_err(), "duplicate registration must fail");
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                    prop_assert!(res.is_ok(), "registration by the administrator must succeed");
+                    // Re-registering with the same commitment while enabled is a silent no-op.
+                    if model.get(&actor_idx) == Some(&(true, meta_marker)) {
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                         let ttl_after = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
                         prop_assert_eq!(ttl_after, instance_ttl_before);
-                    } else {
-                        prop_assert!(res.is_ok(), "fresh registration must succeed");
-                        model.insert(actor_idx, (true, meta_marker));
                     }
+                    model.insert(actor_idx, (true, meta_marker));
                 }
                 AttestorOp::SetEnabled { actor_idx, enabled } => {
                     let addr = &pool[actor_idx];
@@ -479,7 +471,7 @@ proptest! {
                     match model.get_mut(&actor_idx) {
                         None => {
                             prop_assert!(res.is_err(), "unregistered attestor toggle must fail");
-                            prop_assert_eq!(env.events().all().len(), events_before);
+                            prop_assert_eq!(env.events().all().events().len(), 0);
                         }
                         Some((current_enabled, _)) => {
                             prop_assert!(res.is_ok());
@@ -487,7 +479,7 @@ proptest! {
                             *current_enabled = enabled;
                             if was_noop {
                                 // Idempotent toggle must not emit ghost events
-                                prop_assert_eq!(env.events().all().len(), events_before);
+                                prop_assert_eq!(env.events().all().events().len(), 0);
                             }
                         }
                     }
@@ -507,7 +499,7 @@ proptest! {
                         }])
                         .try_set_attestor_enabled(addr, &enabled);
                     prop_assert!(res.is_err(), "unauthorized toggle must fail");
-                    prop_assert_eq!(env.events().all().len(), events_before);
+                    prop_assert_eq!(env.events().all().events().len(), 0);
                 }
                 AttestorOp::Maintain { actor_idx } => {
                     let addr = &pool[actor_idx];
@@ -516,7 +508,7 @@ proptest! {
                         prop_assert!(res.is_ok());
                     } else {
                         prop_assert!(res.is_err());
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                     }
                 }
             }
@@ -543,6 +535,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
     #[test]
+    #[allow(clippy::map_entry)]
     fn active_index_maintains_strict_bijection_across_transitions(
         ops in prop::collection::vec(evidence_index_op_strategy(3), 1..25)
     ) {
@@ -553,10 +546,10 @@ proptest! {
         let admin = Address::generate(&env);
         client.initialize(&admin, &SCHEMA_VERSION);
 
-        let publishers: Vec<Address> = (0..3)
+        let publishers: Vec<Address> = (0..3_u8)
             .map(|i| {
                 let p = Address::generate(&env);
-                client.register_attestor(&p, &BytesN::from_array(&env, &[10 + i as u8; 32]));
+                client.register_attestor(&p, &BytesN::from_array(&env, &[10 + i; 32]));
                 p
             })
             .collect();
@@ -566,7 +559,6 @@ proptest! {
         let mut active_by_key: BTreeMap<(usize, u8), BytesN<32>> = BTreeMap::new();
 
         for op in ops {
-            let events_before = env.events().all().len();
 
             match op {
                 EvidenceIndexOp::Publish { publisher_idx, report_marker } => {
@@ -574,7 +566,7 @@ proptest! {
                     let res = client.try_publish_evidence(&inp);
                     if active_by_key.contains_key(&(publisher_idx, report_marker)) {
                         prop_assert!(res.is_err(), "duplicate active publication must fail");
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                     } else if let Ok(Ok(id)) = res {
                         active_by_key.insert((publisher_idx, report_marker), id.clone());
                         all_ids.push((id, publisher_idx, report_marker));
@@ -593,7 +585,7 @@ proptest! {
                         active_by_key.remove(&(pub_idx, marker));
                     } else {
                         prop_assert!(res.is_err());
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                     }
                 }
                 EvidenceIndexOp::Supersede { record_idx, replacement_marker, authorized } => {
@@ -615,7 +607,7 @@ proptest! {
                         }
                     } else {
                         prop_assert!(res.is_err());
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                     }
                 }
             }
@@ -651,7 +643,6 @@ proptest! {
         client.initialize(&pool[current_admin_idx], &SCHEMA_VERSION);
 
         for op in ops {
-            let events_before = env.events().all().len();
             let ttl_before = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
 
             match op {
@@ -675,7 +666,7 @@ proptest! {
                         pending_admin_idx = Some(candidate_idx);
                     } else {
                         prop_assert!(res.is_err(), "unauthorized or self-proposal must fail");
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                         let ttl_after = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
                         prop_assert_eq!(ttl_after, ttl_before);
                     }
@@ -699,7 +690,7 @@ proptest! {
                         pending_admin_idx = None;
                     } else {
                         prop_assert!(res.is_err());
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                         let ttl_after = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
                         prop_assert_eq!(ttl_after, ttl_before);
                     }
@@ -723,7 +714,7 @@ proptest! {
                         pending_admin_idx = None;
                     } else {
                         prop_assert!(res.is_err(), "non-pending caller accepting must fail");
-                        prop_assert_eq!(env.events().all().len(), events_before);
+                        prop_assert_eq!(env.events().all().events().len(), 0);
                         let ttl_after = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
                         prop_assert_eq!(ttl_after, ttl_before);
                     }
