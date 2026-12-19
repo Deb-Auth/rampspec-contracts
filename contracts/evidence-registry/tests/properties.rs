@@ -854,14 +854,14 @@ impl Lifecycle {
         self.assert_rejected(&before);
     }
 
-    fn revoke(&mut self, record_idx: usize, revoker: Revoker, zero_reason: bool) {
+    fn revoke(&mut self, record_idx: usize, signer: Revoker, zero_reason: bool) {
         if self.records.is_empty() {
             return;
         }
         let index = record_idx % self.records.len();
-        let (id, publisher_idx, _, revoked) = self.records[index].clone();
-        let caller = match revoker {
-            Revoker::Publisher | Revoker::Unsigned => self.publishers[publisher_idx].clone(),
+        let (id, owner, _, revoked) = self.records[index].clone();
+        let caller = match signer {
+            Revoker::Publisher | Revoker::Unsigned => self.publishers[owner].clone(),
             Revoker::Admin => self.admin.clone(),
             Revoker::Stranger => Address::generate(&self.env),
         };
@@ -878,7 +878,7 @@ impl Lifecycle {
             invoke: &invoke,
         }];
         let client = self.client();
-        if revoker == Revoker::Unsigned {
+        if signer == Revoker::Unsigned {
             self.env.set_auths(&[]);
         } else {
             client.env.mock_auths(&auth);
@@ -890,9 +890,9 @@ impl Lifecycle {
             assert_eq!(result, Err(Ok(ContractError::InvalidHash)));
         } else if revoked {
             assert_eq!(result, Err(Ok(ContractError::EvidenceNotActive)));
-        } else if revoker == Revoker::Stranger {
+        } else if signer == Revoker::Stranger {
             assert_eq!(result, Err(Ok(ContractError::Unauthorized)));
-        } else if revoker == Revoker::Unsigned {
+        } else if signer == Revoker::Unsigned {
             assert!(matches!(result, Err(Err(_))), "unsigned revoke: {result:?}");
         } else {
             assert_eq!(result, Ok(Ok(())));
@@ -908,8 +908,8 @@ impl Lifecycle {
         self.assert_rejected(&before);
     }
 
-    fn apply(&mut self, op: LifecycleOp) {
-        match op {
+    fn apply(&mut self, op: &LifecycleOp) {
+        match *op {
             LifecycleOp::Publish {
                 publisher_idx,
                 report_marker,
@@ -969,7 +969,7 @@ proptest! {
     ) {
         let mut model = Lifecycle::new();
         for op in ops {
-            model.apply(op);
+            model.apply(&op);
             model.assert_invariants();
         }
     }
