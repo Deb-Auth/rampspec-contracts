@@ -860,3 +860,114 @@ fn web_auth_verify_stays_within_resource_budgets() {
         assert_web_auth_scenario(&env, &baselines, "boundary_sized", &client, &args, 3);
     }
 }
+
+// Issue #135: Budget evidence lookup reads
+
+/// Runs one lookup and checks it against its `evidenceLookupScenarios` ceiling.
+fn assert_lookup_budget(env: &Env, scenario: &str, lookup: impl FnOnce()) {
+    let limits = &load_baselines()["evidenceLookupScenarios"][scenario];
+    let limit = |field: &str| {
+        limits[field]
+            .as_i64()
+            .unwrap_or_else(|| panic!("missing {field} for {scenario}"))
+    };
+
+    lookup();
+
+    // Both describe the latest invocation, so read them before anything else.
+    let resources = env.cost_estimate().resources();
+    let events = env.events().all().events().len();
+    let reads = resources.memory_read_entries + resources.disk_read_entries;
+    for (field, actual) in [
+        ("cpuMax", resources.instructions),
+        ("memoryMax", resources.mem_bytes),
+        ("ledgerReadsMax", i64::from(reads)),
+        ("storageWritesMax", i64::from(resources.write_entries)),
+        ("eventsMax", i64::try_from(events).unwrap()),
+    ] {
+        assert!(
+            actual <= limit(field),
+            "{scenario}: {actual} exceeds {field} {}",
+            limit(field)
+        );
+    }
+}
+
+/// Instance TTL, then the TTL of the evidence and attestor entries.
+fn lookup_ttls(
+    env: &Env,
+    contract_id: &Address,
+    id: &BytesN<32>,
+    publisher: &Address,
+) -> (u32, u32, u32) {
+    env.as_contract(contract_id, || {
+        let persistent = env.storage().persistent();
+        (
+            env.storage().instance().get_ttl(),
+            persistent.get_ttl(&PersistentKeyV1::Evidence(id.clone())),
+            persistent.get_ttl(&PersistentKeyV1::Attestor(publisher.clone())),
+        )
+    })
+}
+
+#[test]
+fn evidence_lookups_stay_within_reviewed_read_budgets() {
+    // The later ledger is past the instance TTL threshold, so present lookups
+    // also pay for the extension.
+    for ledger in [0, 2_000_000] {
+        let (env, contract_id, publisher) = setup();
+        let client = EvidenceRegistryClient::new(&env, &contract_id);
+        let id = client.publish_evidence(&input(&env, &publisher, 1));
+        let missing_id = BytesN::from_array(&env, &[99; 32]);
+        let missing_attestor = Address::generate(&env);
+        env.ledger().set_sequence_number(ledger);
+        // Reads are public.
+        env.set_auths(&[]);
+        let before = lookup_ttls(&env, &contract_id, &id, &publisher);
+
+        assert_lookup_budget(&env, "get_evidence_missing", || {
+            assert_eq!(client.get_evidence(&missing_id), None);
+        });
+        assert_lookup_budget(&env, "is_active_missing", || {
+            assert!(!client.is_active(&missing_id));
+        });
+        assert_lookup_budget(&env, "get_attestor_missing", || {
+            assert_eq!(client.get_attestor(&missing_attestor), None);
+        });
+        assert_eq!(lookup_ttls(&env, &contract_id, &id, &publisher), before);
+
+        assert_lookup_budget(&env, "get_evidence_present", || {
+            assert_eq!(
+                client.get_evidence(&id).map(|record| record.id),
+                Some(id.clone())
+            );
+        });
+        assert_lookup_budget(&env, "is_active_present", || {
+            assert!(client.is_active(&id));
+        });
+        assert_lookup_budget(&env, "get_attestor_present", || {
+            assert!(client.get_attestor(&publisher).is_some());
+        });
+        let after = lookup_ttls(&env, &contract_id, &id, &publisher);
+        assert_eq!((after.1, after.2), (before.1, before.2));
+        assert!(after.0 >= before.0);
+    }
+}
+
+#[test]
+fn terminal_evidence_lookups_use_the_same_read_budgets() {
+    let (env, contract_id, publisher) = setup();
+    let client = EvidenceRegistryClient::new(&env, &contract_id);
+    let superseded = client.publish_evidence(&input(&env, &publisher, 1));
+    let revoked = client.supersede_evidence(&superseded, &input(&env, &publisher, 2), &publisher);
+    client.revoke_evidence(&revoked, &BytesN::from_array(&env, &[8; 32]), &publisher);
+
+    for id in [superseded, revoked] {
+        assert_lookup_budget(&env, "get_evidence_present", || {
+            assert!(client.get_evidence(&id).is_some());
+        });
+        assert_lookup_budget(&env, "is_active_present", || {
+            assert!(!client.is_active(&id));
+        });
+    }
+}
