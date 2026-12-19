@@ -295,6 +295,8 @@ impl EvidenceRegistry {
         record.is_some_and(|value| value.status == EvidenceStatus::Active)
     }
 
+    // `reason_hash` is opaque here; see docs/revocation-reasons.md for the
+    // canonical off-chain derivation.
     pub fn revoke_evidence(
         env: Env,
         id: BytesN<32>,
