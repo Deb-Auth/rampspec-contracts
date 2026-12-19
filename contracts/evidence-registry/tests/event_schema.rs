@@ -7,8 +7,10 @@ use soroban_sdk::{
     testutils::Address as _,
 };
 
+use proptest::prelude::*;
 use rampspec_shared_types::ContractError;
 use serde_json::Value;
+use soroban_sdk::xdr::{ContractEventBody, Limits, ScSymbol, ScVal, WriteXdr};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn assert_schema<E: Event>(
@@ -345,4 +347,91 @@ fn events_contain_only_approved_public_information() {
         reason_hash: hash,
     };
     assert_no_prohibited_fields(&env, &evidence_revoked);
+}
+
+#[path = "../../../fuzz/shared/evidence_event_xdr.rs"]
+mod evidence_event_xdr;
+
+/// The field names the committed spec gives `event`, split into topics and data.
+fn spec_fields(spec: &Value, event: &str) -> (String, Vec<String>, Vec<String>) {
+    let entry = spec
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["event_v0"])
+        .find(|entry| entry["name"] == event)
+        .unwrap_or_else(|| panic!("{event} missing from the spec"));
+    let fields = |location: &str| {
+        entry["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|param| param["location"] == location)
+            .map(|param| param["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let prefix = entry["prefix_topics"][0].as_str().unwrap().to_string();
+    (prefix, fields("topic_list"), fields("data"))
+}
+
+#[test]
+fn evidence_event_xdr_matches_the_committed_spec() {
+    let spec: Value = serde_json::from_str(include_str!(
+        "../../../artifacts/specs/evidence_registry.json"
+    ))
+    .unwrap();
+    let env = Env::default();
+    let events = evidence_event_xdr::evidence_events(&env, &[7; 256]);
+
+    for (event, name) in
+        events
+            .iter()
+            .zip(["EvidencePublished", "EvidenceRevoked", "EvidenceSuperseded"])
+    {
+        let (prefix, topics, mut data) = spec_fields(&spec, name);
+        let ContractEventBody::V0(body) = &event.body;
+        assert_eq!(body.topics.len(), topics.len() + 1, "{name}");
+        assert_eq!(
+            body.topics[0],
+            ScVal::Symbol(ScSymbol(prefix.try_into().unwrap()))
+        );
+        let ScVal::Map(Some(map)) = &body.data else {
+            panic!("{name} data must be a map");
+        };
+        let keys: Vec<String> = map
+            .iter()
+            .map(|entry| match &entry.key {
+                ScVal::Symbol(key) => key.to_utf8_string().unwrap(),
+                other => panic!("{name} has a non-symbol key {other:?}"),
+            })
+            .collect();
+        data.sort();
+        assert_eq!(keys, data, "{name}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn evidence_event_xdr_round_trips(data in prop::collection::vec(any::<u8>(), 0..512)) {
+        evidence_event_xdr::check_decode(&data);
+        let _ = evidence_event_xdr::evidence_events(&Env::default(), &data);
+    }
+
+    /// Corrupting one byte of a valid event must never yield a second
+    /// encoding of any event.
+    #[test]
+    fn mutated_evidence_event_xdr_stays_canonical(
+        event_idx in 0usize..3,
+        position in any::<prop::sample::Index>(),
+        flip in 1u8..=255,
+    ) {
+        let env = Env::default();
+        let events = evidence_event_xdr::evidence_events(&env, &[7; 256]);
+        let mut bytes = events[event_idx].to_xdr(Limits::none()).unwrap();
+        let position = position.index(bytes.len());
+        bytes[position] ^= flip;
+        evidence_event_xdr::check_decode(&bytes);
+    }
 }
